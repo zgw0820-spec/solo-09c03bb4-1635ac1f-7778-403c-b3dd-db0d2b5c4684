@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>IPFIX 换端核实台</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <h1>IPFIX 换端核实台</h1>
+  <p class="sub">UDP 中继 · 两台交换机样例（观测域 7 / 模板 300，但字段顺序不同）· 旧端持续收报 · 新端仅收接入后送达中继的流记录</p>
+  <div class="toolbar">
+    <button id="refresh" class="ghost">刷新状态</button>
+    <span id="clock" class="clock"></span>
+    <span id="banner" class="banner"></span>
+  </div>
+</header>
+
+<main>
+  <section class="panel" id="relay-panel">
+    <h2>中继 <small id="relay-listen"></small></h2>
+    <div class="kv" id="relay-kv"></div>
+    <div class="control-row">
+      <button id="attach" class="primary">接入新端（回放已有模板）</button>
+      <button id="replay" class="ghost">再次回放模板到新端</button>
+      <button id="detach" class="ghost">断开新端</button>
+      <button id="reset-all" class="danger">全部重置</button>
+    </div>
+    <div id="relay-result" class="result"></div>
+    <h3>按来源的模板缓存</h3>
+    <div class="table-wrap"><table id="relay-templates"></table></div>
+  </section>
+
+  <section class="panel">
+    <h2>样例交换机</h2>
+    <div class="switch-grid" id="switches"></div>
+  </section>
+
+  <section class="panel span-2">
+    <h2>两端解码对照</h2>
+    <div id="compare-banner" class="compare-banner"></div>
+    <div class="side-grid">
+      <div class="side old-side">
+        <h3>旧分析器 <small id="old-meta"></small></h3>
+        <div id="old-body"></div>
+      </div>
+      <div class="side new-side">
+        <h3>新分析器 <small id="new-meta"></small></h3>
+        <div id="new-body"></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel span-2">
+    <h2>丢弃记录（缺模板等）</h2>
+    <div class="side-grid">
+      <div class="side">
+        <h3>中继丢弃</h3>
+        <div class="table-wrap"><table id="relay-drops"></table></div>
+      </div>
+      <div class="side">
+        <h3>分析器丢弃</h3>
+        <div class="side-split">
+          <div><h4>旧端</h4><div class="table-wrap"><table id="old-drops"></table></div></div>
+          <div><h4>新端</h4><div class="table-wrap"><table id="new-drops"></table></div></div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <span>中继：<code id="svc-relay"></code></span>
+  <span>旧端：<code id="svc-old"></code></span>
+  <span>新端：<code id="svc-new"></code></span>
+</footer>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
