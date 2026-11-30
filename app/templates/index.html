@@ -9,7 +9,7 @@
 <body>
 <header>
   <h1>IPFIX 换端核实台</h1>
-  <p class="sub">UDP 中继 · 两台交换机样例（观测域 7 / 模板 300，但字段顺序不同）· 旧端持续收报 · 新端仅收接入后送达中继的流记录</p>
+  <p class="sub">UDP 中继同端口混收 IPFIX 与 NetFlow v9（v9 转成 IPFIX）· 两台交换机样例（观测域/源 ID 7、模板 300，各路字段顺序不同）· 旧端持续收报 · 新端仅收接入后送达中继的流记录</p>
   <div class="toolbar">
     <button id="refresh" class="ghost">刷新状态</button>
     <span id="clock" class="clock"></span>
@@ -28,8 +28,12 @@
       <button id="reset-all" class="danger">全部重置</button>
     </div>
     <div id="relay-result" class="result"></div>
-    <h3>按来源的模板缓存</h3>
+    <h3>出方向路径（每条源+协议一个独立套接字）</h3>
+    <div class="table-wrap"><table id="relay-egress"></table></div>
+    <h3>原生 IPFIX 模板缓存</h3>
     <div class="table-wrap"><table id="relay-templates"></table></div>
+    <h3>NetFlow v9 模板缓存（含不支持的定义与停发原因）</h3>
+    <div class="table-wrap"><table id="relay-v9-templates"></table></div>
   </section>
 
   <section class="panel">
@@ -38,7 +42,7 @@
   </section>
 
   <section class="panel span-2">
-    <h2>两端解码对照</h2>
+    <h2>两端解码对照（按出方向路径分列，值为各路实收解出）</h2>
     <div id="compare-banner" class="compare-banner"></div>
     <div class="side-grid">
       <div class="side old-side">

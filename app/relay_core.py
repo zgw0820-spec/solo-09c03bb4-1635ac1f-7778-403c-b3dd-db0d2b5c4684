@@ -6,17 +6,27 @@ always and to the new analyzer only once it has been attached.
 
 Design notes
 ------------
+* One UDP port receives IPFIX (version 10) and NetFlow v9 (version 9)
+  datagrams mixed together; the version field selects the parser.
 * Template caches are keyed by ``(exporter_ip, exporter_port, odid,
-  template_id)``.  This is essential: the two switch sample sources share
-  observation domain id and template id but use different field orders, so a
-  cache keyed only by ODID/template id would decode one switch with the other
-  switch's template.
+  template_id)`` and the two protocols use *separate* caches: a v9 source id
+  may equal an IPFIX observation domain id and the template ids may collide
+  as well, even on the same exporter IP:port.  Each side updates its own
+  cache and the analyzers decode each stream with its own template.
+* Every ``Forward`` carries a ``protocol`` tag so the UDP layer gives each
+  exporter *and each protocol* its own egress socket.  The analyzers key
+  their caches by UDP peer, so the converted v9 stream and the native IPFIX
+  stream of the same exporter never share a template cache entry.
 * Set payloads are forwarded byte-for-byte.  Template field order is therefore
   preserved all the way to the analyzers.
 * A message may contain several sets.  Each set is handled separately so one
   data set with an unknown template is dropped while the other sets in the
   same message continue.
 * Only ordinary template sets (id 2) and fixed-length data sets are accepted.
+* NetFlow v9 templates are convertible only when they carry src/dst IPv4,
+  IN_BYTES, FIRST_SWITCHED and LAST_SWITCHED as 4-octet fields.  A template
+  id that is redefined into an unsupported shape stops (drops) the v9 data
+  referencing it until a supported definition arrives again.
 """
 
 from __future__ import annotations
@@ -26,10 +36,22 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Deque, Iterable
 
-from . import ipfix
+from . import ipfix, netflow9
 
 NEW = "new"
 OLD = "old"
+
+PROTOCOL_IPFIX = "ipfix"
+PROTOCOL_V9 = "v9"
+
+# The IPFIX template the relay generates for every supported v9 template.
+V9_CONVERTED_FIELDS: tuple[ipfix.FieldSpec, ...] = (
+    ipfix.FieldSpec(ie=8, length=4),    # sourceIPv4Address
+    ipfix.FieldSpec(ie=12, length=4),   # destinationIPv4Address
+    ipfix.FieldSpec(ie=1, length=4),    # octetDeltaCount
+    ipfix.FieldSpec(ie=152, length=8),  # flowStartMilliseconds
+    ipfix.FieldSpec(ie=153, length=8),  # flowEndMilliseconds
+)
 
 
 @dataclass(frozen=True)
@@ -40,6 +62,7 @@ class Forward:
     source_port: int
     message: bytes
     targets: frozenset[str]
+    protocol: str = PROTOCOL_IPFIX
 
 
 @dataclass
@@ -92,12 +115,53 @@ class TemplateEntry:
 
 
 @dataclass
+class V9TemplateEntry:
+    """A NetFlow v9 template as last defined by the exporter.
+
+    Unsupported definitions are kept (with the reason) so that data
+    referencing the template id is dropped with an explanation instead of
+    being decoded with a stale definition.
+    """
+
+    source_ip: str
+    source_port: int
+    source_id: int
+    template_id: int
+    fields: tuple[netflow9.V9Field, ...]
+    supported: bool
+    reason: str
+    updated_at: float
+
+    @property
+    def record_length(self) -> int | None:
+        try:
+            return netflow9.record_length(self.fields)
+        except netflow9.V9Error:
+            return None
+
+    def as_dict(self) -> dict:
+        return {
+            "source": f"{self.source_ip}:{self.source_port}",
+            "source_ip": self.source_ip,
+            "source_port": self.source_port,
+            "source_id": self.source_id,
+            "template_id": self.template_id,
+            "fields": [f.as_dict() for f in self.fields],
+            "record_length": self.record_length,
+            "supported": self.supported,
+            "reason": self.reason,
+            "updated_at": self.updated_at,
+        }
+
+
+@dataclass
 class ExporterStats:
     source_ip: str
     source_port: int
     datagrams: int = 0
     bytes: int = 0
     messages: int = 0
+    v9_packets: int = 0
     template_sets: int = 0
     template_records: int = 0
     data_sets: int = 0
@@ -114,6 +178,7 @@ class ExporterStats:
             "datagrams": self.datagrams,
             "bytes": self.bytes,
             "messages": self.messages,
+            "v9_packets": self.v9_packets,
             "template_sets": self.template_sets,
             "template_records": self.template_records,
             "data_sets": self.data_sets,
@@ -137,6 +202,7 @@ class RelayCore:
 
     def __init__(self, *, max_drops: int = 100, max_templates: int = 1000):
         self.templates: dict[tuple[str, int, int, int], TemplateEntry] = {}
+        self.v9_templates: dict[tuple[str, int, int, int], V9TemplateEntry] = {}
         self.exporters: dict[tuple[str, int], ExporterStats] = {}
         self.drops: Deque[DropEvent] = deque(maxlen=max_drops)
         self.new_attached = False
@@ -144,6 +210,9 @@ class RelayCore:
         self.started_at = time.time()
         self.total_drops = 0
         self.messages_parsed = 0
+        self.v9_packets = 0
+        self.v9_records_converted = 0
+        self._v9_sequences: dict[tuple[str, int, int], int] = {}
 
     # ------------------------------------------------------------------ helpers
     def _stats(self, source: tuple[str, int]) -> ExporterStats:
@@ -215,13 +284,40 @@ class RelayCore:
     def handle_datagram(
         self, data: bytes, source: tuple[str, int]
     ) -> list[Forward]:
-        """Process one UDP datagram, returning messages to forward."""
+        """Process one UDP datagram, returning messages to forward.
+
+        IPFIX and NetFlow v9 share the same UDP port; the version field in
+        the first two octets selects the parser.
+        """
         at = time.time()
         stats = self._stats(source)
         stats.datagrams += 1
         stats.bytes += len(data)
         stats.last_seen = at
 
+        if len(data) >= 2:
+            version = int.from_bytes(data[:2], "big")
+            if version == ipfix.VERSION:
+                return self._handle_ipfix_datagram(data, source, stats, at)
+            if version == netflow9.VERSION:
+                return self._handle_v9_datagram(data, source, stats, at)
+            self._drop(
+                source,
+                "unknown-version",
+                detail=f"neither IPFIX (10) nor NetFlow v9 (9): version {version}",
+                at=at,
+            )
+        else:
+            self._drop(source, "malformed-datagram", detail="datagram too short", at=at)
+        return []
+
+    def _handle_ipfix_datagram(
+        self,
+        data: bytes,
+        source: tuple[str, int],
+        stats: ExporterStats,
+        at: float,
+    ) -> list[Forward]:
         forwards: list[Forward] = []
         try:
             for message in ipfix.iter_messages(data):
@@ -371,6 +467,245 @@ class RelayCore:
         stats.sets_forwarded += 1
         return [forward]
 
+    # ----------------------------------------------------------- NetFlow v9
+    def _handle_v9_datagram(
+        self,
+        data: bytes,
+        source: tuple[str, int],
+        stats: ExporterStats,
+        at: float,
+    ) -> list[Forward]:
+        try:
+            packet = netflow9.parse_packet(data)
+        except netflow9.V9Error as exc:
+            self._drop(source, "malformed-v9-datagram", detail=str(exc), at=at)
+            return []
+        self.v9_packets += 1
+        stats.v9_packets += 1
+
+        forwards: list[Forward] = []
+        for flowset in packet.flowsets:
+            flowset_id = flowset.flowset_id
+            if flowset_id == netflow9.FLOWSET_TEMPLATE:
+                stats.template_sets += 1
+                forwards.extend(
+                    self._handle_v9_templates(
+                        flowset.payload, packet, source, stats, at
+                    )
+                )
+            elif flowset_id == netflow9.FLOWSET_OPTIONS_TEMPLATE:
+                stats.template_sets += 1
+                self._drop(
+                    source,
+                    "options-template-unsupported",
+                    odid=packet.source_id,
+                    detail="v9 options FlowSet; only ordinary templates are processed",
+                    at=at,
+                )
+            elif flowset_id >= netflow9.FIRST_TEMPLATE_ID:
+                stats.data_sets += 1
+                forward = self._handle_v9_data(flowset, packet, source, stats, at)
+                if forward is not None:
+                    forwards.append(forward)
+            else:
+                self._drop(
+                    source,
+                    "unsupported-set-id",
+                    odid=packet.source_id,
+                    template_id=flowset_id,
+                    detail=f"reserved v9 FlowSet id {flowset_id}",
+                    at=at,
+                )
+        return forwards
+
+    def _v9_sequence(
+        self, source: tuple[str, int], source_id: int, advance: int = 0
+    ) -> int:
+        key = (source[0], source[1], source_id)
+        sequence = self._v9_sequences.get(key, 0)
+        self._v9_sequences[key] = sequence + advance
+        return sequence
+
+    def _v9_converted_template_message(
+        self, template_id: int, packet: netflow9.V9Packet, source: tuple[str, int]
+    ) -> bytes:
+        payload = ipfix.encode_template_payload(
+            [
+                ipfix.TemplateRecord(
+                    template_id=template_id, fields=V9_CONVERTED_FIELDS
+                )
+            ]
+        )
+        return ipfix.build_message(
+            [(ipfix.SET_ID_TEMPLATE, payload)],
+            observation_domain_id=packet.source_id,
+            sequence_number=self._v9_sequence(source, packet.source_id),
+            export_time=packet.unix_secs,
+        )
+
+    def _handle_v9_templates(
+        self,
+        payload: bytes,
+        packet: netflow9.V9Packet,
+        source: tuple[str, int],
+        stats: ExporterStats,
+        at: float,
+    ) -> list[Forward]:
+        try:
+            records = netflow9.parse_template_flowset(payload)
+        except netflow9.V9Error as exc:
+            self._drop(
+                source,
+                "malformed-template",
+                odid=packet.source_id,
+                detail=str(exc),
+                at=at,
+            )
+            return []
+
+        forwards: list[Forward] = []
+        for record in records:
+            stats.template_records += 1
+            reason = netflow9.unsupported_reason(record.fields)
+            key = (source[0], source[1], packet.source_id, record.template_id)
+            if (
+                len(self.v9_templates) >= self.max_templates
+                and key not in self.v9_templates
+            ):
+                self._drop(
+                    source,
+                    "template-cache-full",
+                    odid=packet.source_id,
+                    template_id=record.template_id,
+                    at=at,
+                )
+                continue
+            # Replace whatever definition was cached, even a supported one:
+            # the exporter's latest definition wins.
+            self.v9_templates[key] = V9TemplateEntry(
+                source_ip=source[0],
+                source_port=source[1],
+                source_id=packet.source_id,
+                template_id=record.template_id,
+                fields=record.fields,
+                supported=reason is None,
+                reason=reason or "",
+                updated_at=at,
+            )
+            if reason is not None:
+                self._drop(
+                    source,
+                    "v9-template-unsupported",
+                    odid=packet.source_id,
+                    template_id=record.template_id,
+                    detail=(
+                        f"v9 模板改为不支持的定义（{reason}）；引用该模板号的 "
+                        "v9 数据将停发，收到支持的定义后恢复"
+                    ),
+                    at=at,
+                )
+                continue
+            # Announce the converted IPFIX template downstream so analyzers
+            # can decode the converted data records that follow.
+            message = self._v9_converted_template_message(
+                record.template_id, packet, source
+            )
+            stats.sets_forwarded += 1
+            forwards.append(
+                Forward(
+                    source_ip=source[0],
+                    source_port=source[1],
+                    message=message,
+                    targets=self._targets(),
+                    protocol=PROTOCOL_V9,
+                )
+            )
+        return forwards
+
+    def _handle_v9_data(
+        self,
+        flowset: netflow9.V9FlowSet,
+        packet: netflow9.V9Packet,
+        source: tuple[str, int],
+        stats: ExporterStats,
+        at: float,
+    ) -> Forward | None:
+        template_id = flowset.flowset_id
+        key = (source[0], source[1], packet.source_id, template_id)
+        entry = self.v9_templates.get(key)
+        if entry is None:
+            self._drop(
+                source,
+                "missing-template",
+                odid=packet.source_id,
+                template_id=template_id,
+                detail="v9 data FlowSet dropped; no template cached",
+                at=at,
+            )
+            return None
+        if not entry.supported:
+            self._drop(
+                source,
+                "v9-template-unsupported",
+                odid=packet.source_id,
+                template_id=template_id,
+                detail=(
+                    f"v9 数据停发：模板 {template_id} 当前为不支持的定义"
+                    f"（{entry.reason}），等待支持的定义"
+                ),
+                at=at,
+            )
+            return None
+        try:
+            raws = list(netflow9.iter_data_records(entry.fields, flowset.payload))
+        except netflow9.V9Error as exc:
+            self._drop(
+                source,
+                "malformed-data",
+                odid=packet.source_id,
+                template_id=template_id,
+                detail=str(exc),
+                at=at,
+            )
+            return None
+        if not raws:
+            self._drop(
+                source,
+                "empty-data",
+                odid=packet.source_id,
+                template_id=template_id,
+                at=at,
+            )
+            return None
+        converted = [
+            netflow9.convert_record(
+                entry.fields,
+                raw,
+                sys_uptime_ms=packet.sys_uptime_ms,
+                unix_secs=packet.unix_secs,
+            )
+            for raw in raws
+        ]
+        message = ipfix.build_data_message(
+            template_id,
+            converted,
+            observation_domain_id=packet.source_id,
+            sequence_number=self._v9_sequence(
+                source, packet.source_id, advance=len(converted)
+            ),
+            export_time=packet.unix_secs,
+        )
+        stats.records += len(converted)
+        stats.sets_forwarded += 1
+        self.v9_records_converted += len(converted)
+        return Forward(
+            source_ip=source[0],
+            source_port=source[1],
+            message=message,
+            targets=self._targets(),
+            protocol=PROTOCOL_V9,
+        )
+
     # ------------------------------------------------------------------ replay
     def build_template_replay(self) -> list[Forward]:
         """Templates to send to the new analyzer when it is attached.
@@ -378,7 +713,8 @@ class RelayCore:
         Replaying the relay's cached templates makes the first data batch the
         new analyzer receives decodable with templates that the relay already
         holds.  Templates are grouped per exporter/ODID so the analyzers keep
-        each exporter's original field order.
+        each exporter's original field order.  Supported v9 templates are
+        replayed as their converted IPFIX form on the v9 egress stream.
         """
         groups: dict[tuple[str, int, int], list[ipfix.TemplateRecord]] = {}
         for (source_ip, source_port, odid, _tid), entry in sorted(
@@ -405,6 +741,37 @@ class RelayCore:
                     source_port=source_port,
                     message=message,
                     targets=frozenset({NEW}),
+                    protocol=PROTOCOL_IPFIX,
+                )
+            )
+        v9_groups: dict[tuple[str, int, int], list[ipfix.TemplateRecord]] = {}
+        for (source_ip, source_port, source_id, _tid), entry in sorted(
+            self.v9_templates.items()
+        ):
+            if not entry.supported:
+                continue
+            v9_groups.setdefault((source_ip, source_port, source_id), []).append(
+                ipfix.TemplateRecord(
+                    template_id=entry.template_id, fields=V9_CONVERTED_FIELDS
+                )
+            )
+        for (source_ip, source_port, source_id), records in v9_groups.items():
+            payload = ipfix.encode_template_payload(records)
+            message = ipfix.build_message(
+                [(ipfix.SET_ID_TEMPLATE, payload)],
+                observation_domain_id=source_id,
+                sequence_number=self._v9_sequence(
+                    (source_ip, source_port), source_id
+                ),
+                export_time=now,
+            )
+            forwards.append(
+                Forward(
+                    source_ip=source_ip,
+                    source_port=source_port,
+                    message=message,
+                    targets=frozenset({NEW}),
+                    protocol=PROTOCOL_V9,
                 )
             )
         return forwards
@@ -424,6 +791,14 @@ class RelayCore:
             "started_at": self.started_at,
             "messages_parsed": self.messages_parsed,
             "total_drops": self.total_drops,
+            "v9": {
+                "packets": self.v9_packets,
+                "records_converted": self.v9_records_converted,
+                "templates": len(self.v9_templates),
+                "unsupported": sum(
+                    1 for entry in self.v9_templates.values() if not entry.supported
+                ),
+            },
             "counters": {
                 "exporters": len(self.exporters),
                 "templates": len(self.templates),
@@ -436,6 +811,10 @@ class RelayCore:
             "templates": [
                 entry.as_dict()
                 for _key, entry in sorted(self.templates.items())
+            ],
+            "v9_templates": [
+                entry.as_dict()
+                for _key, entry in sorted(self.v9_templates.items())
             ],
             "drops": [event.as_dict() for event in list(self.drops)],
         }

@@ -126,6 +126,50 @@ def create_app() -> FastAPI:
                 json={"count": body.count},
             )
 
+    @app.post("/api/switch/{switch}/v9-template")
+    async def send_v9_template(switch: str):
+        service = {"a": "switch_a", "b": "switch_b"}.get(switch)
+        if service is None:
+            raise HTTPException(status_code=404, detail="unknown switch")
+        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+            return await call(client, service, "POST", "/send/v9-template")
+
+    @app.post("/api/switch/{switch}/v9-unsupported-template")
+    async def send_v9_unsupported(switch: str):
+        service = {"a": "switch_a", "b": "switch_b"}.get(switch)
+        if service is None:
+            raise HTTPException(status_code=404, detail="unknown switch")
+        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+            return await call(client, service, "POST", "/send/v9-unsupported-template")
+
+    @app.post("/api/switch/{switch}/v9-data")
+    async def send_v9_data(switch: str, body: CountBody):
+        service = {"a": "switch_a", "b": "switch_b"}.get(switch)
+        if service is None:
+            raise HTTPException(status_code=404, detail="unknown switch")
+        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+            return await call(
+                client, service, "POST", "/send/v9-data", json={"count": body.count}
+            )
+
+    @app.post("/api/switch/{switch}/v9-wraparound")
+    async def send_v9_wraparound(switch: str):
+        service = {"a": "switch_a", "b": "switch_b"}.get(switch)
+        if service is None:
+            raise HTTPException(status_code=404, detail="unknown switch")
+        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+            return await call(client, service, "POST", "/send/v9-wraparound")
+
+    @app.post("/api/switch/{switch}/mixed")
+    async def send_mixed(switch: str, body: CountBody):
+        service = {"a": "switch_a", "b": "switch_b"}.get(switch)
+        if service is None:
+            raise HTTPException(status_code=404, detail="unknown switch")
+        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+            return await call(
+                client, service, "POST", "/send/mixed", json={"count": body.count}
+            )
+
     @app.post("/api/analyzer/{side}/reset")
     async def reset_analyzer(side: str):
         if side not in ("old", "new"):

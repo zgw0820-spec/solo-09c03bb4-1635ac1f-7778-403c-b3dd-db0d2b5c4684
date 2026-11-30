@@ -1,11 +1,14 @@
 """UDP IPFIX relay with HTTP control endpoints.
 
-Ingress: UDP (default 2055) from the sample switches.
+Ingress: UDP (default 2055) from the sample switches, accepting IPFIX and
+NetFlow v9 datagrams mixed on the same port (v9 is converted to IPFIX).
 Egress:  the old analyzer always, the new analyzer only after ``/attach``.
 
-Every exporter gets its own egress socket, so the analyzers can key template
-caches by the relay's source port and keep the two switches apart even though
-both use observation domain 7 and template 300.
+Every exporter *and protocol* gets its own egress socket, so the analyzers
+can key template caches by the relay's source port and keep the two switches
+apart even though both use observation domain 7 and template 300 — and keep
+an exporter's converted v9 stream apart from its native IPFIX stream when
+the v9 source id and template id collide with the IPFIX ones.
 """
 
 from __future__ import annotations
@@ -38,7 +41,7 @@ class RelayService:
         self.core = RelayCore()
         self._lock = threading.RLock()
         self._sock: socket.socket | None = None
-        self._egress: dict[tuple[str, int], socket.socket] = {}
+        self._egress: dict[tuple[str, int, str], socket.socket] = {}
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self.stats = {
@@ -81,12 +84,12 @@ class RelayService:
             forwards = self.handle(data, (peer[0], peer[1]))
             self.dispatch(forwards)
 
-    def _egress_socket(self, source: tuple[str, int]) -> socket.socket:
-        sock = self._egress.get(source)
+    def _egress_socket(self, stream: tuple[str, int, str]) -> socket.socket:
+        sock = self._egress.get(stream)
         if sock is None:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             sock.bind(("0.0.0.0", 0))
-            self._egress[source] = sock
+            self._egress[stream] = sock
         return sock
 
     def handle(self, data: bytes, source: tuple[str, int]) -> list[Forward]:
@@ -95,7 +98,9 @@ class RelayService:
 
     def dispatch(self, forwards: list[Forward]) -> None:
         for forward in forwards:
-            sock = self._egress_socket((forward.source_ip, forward.source_port))
+            sock = self._egress_socket(
+                (forward.source_ip, forward.source_port, forward.protocol)
+            )
             for target in forward.targets:
                 address = self.old_addr if target == OLD else self.new_addr
                 try:
@@ -146,6 +151,16 @@ class RelayService:
                 "old_target": f"{self.old_addr[0]}:{self.old_addr[1]}",
                 "new_target": f"{self.new_addr[0]}:{self.new_addr[1]}",
                 "transport": self.stats,
+                "egress": [
+                    {
+                        "source": f"{ip}:{port}",
+                        "source_ip": ip,
+                        "source_port": port,
+                        "protocol": protocol,
+                        "egress_port": sock.getsockname()[1],
+                    }
+                    for (ip, port, protocol), sock in sorted(self._egress.items())
+                ],
                 **self.core.state(),
             }
 
